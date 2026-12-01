@@ -99,6 +99,7 @@ top_cause AS (
 
 SELECT
     b.route_id,
+    br.hand_checked,
     b.bucket_15m_epoch,
     b.n_vehicles,
     b.mean_delay_sec,
@@ -133,6 +134,8 @@ SELECT
            OR b.target_delay_30m_sec >= 420
          THEN 1 ELSE 0 END                  AS target_surge_30m
 FROM bus b
+JOIN bus_routes br
+       ON br.route_id = b.route_id
 LEFT JOIN rail_agg r
        ON r.route_id = b.route_id AND r.bucket_15m_epoch = b.bucket_15m_epoch
 LEFT JOIN top_cause tc

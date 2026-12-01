@@ -11,7 +11,7 @@ import joblib
 import pandas as pd
 import streamlit as st
 
-from src.config import ARTIFACTS_DIR, BUS_ROUTES, RAIL_LINES, ROUTE_RAIL_LINKS, SQL_DIR
+from src.config import ARTIFACTS_DIR, SQL_DIR, get_connection
 from src.ingest import load_simulation, read_metadata
 from src.nlp_parser import parse_bulletin, status_category
 from src.simulate import JST
@@ -28,10 +28,15 @@ def load_pipeline():
         if not read_metadata():
             load_simulation()
         run_training()
-    return joblib.load(bundle_path), load_feature_table(), read_metadata()
+    conn = get_connection()
+    routes = pd.read_sql("SELECT * FROM bus_routes", conn).set_index("route_id")
+    links = pd.read_sql("SELECT l.route_id, l.relation, r.name_en AS line FROM route_rail_links l "
+                        "JOIN rail_lines r USING (line_id)", conn)
+    conn.close()
+    return joblib.load(bundle_path), load_feature_table(), read_metadata(), routes, links
 
 
-bundle, features, meta = load_pipeline()
+bundle, features, meta, routes, links = load_pipeline()
 report = bundle["report"]
 
 st.title("🚌 Tokyo rail-to-bus spillover")
@@ -53,11 +58,12 @@ with monitor:
     st.caption(f"Latest 15-minute interval in the database: "
                f"{pd.Timestamp(latest_epoch, unit='s', tz='UTC').tz_convert(JST):%Y-%m-%d %H:%M} JST")
 
-    routes = {r.route_id: r for r in BUS_ROUTES}
-    lines = {l.line_id: l for l in RAIL_LINES}
+    latest = latest.sort_values("forecast", ascending=False)
     linked = {}
-    for route_id, line_id, relation in ROUTE_RAIL_LINKS:
-        linked.setdefault(route_id, []).append(f"{lines[line_id].name_en} ({relation.replace('_', ' ')})")
+    for route_id, line, relation in zip(links["route_id"], links["line"], links["relation"]):
+        linked.setdefault(route_id, []).append(f"{line} ({relation.replace('_', ' ')})")
+    label = lambda r: routes.at[r, "route_code"] + ("  " + routes.at[r, "name_en"]  # noqa: E731
+                                                    if routes.at[r, "name_en"] != routes.at[r, "route_code"] else "")
 
     c1, c2, c3 = st.columns(3)
     c1.metric("Bus routes", len(latest))
@@ -65,7 +71,8 @@ with monitor:
     c3.metric("Largest forecast delay", f"{latest['forecast'].max() / 60:.1f} min")
 
     table = pd.DataFrame({
-        "Route": [f"{routes[r].route_code}  {routes[r].name_en}" for r in latest["route_id"]],
+        "Route": [label(r) for r in latest["route_id"]],
+        "Hand-checked": ["✓" if routes.at[r, "hand_checked"] else "" for r in latest["route_id"]],
         "Delay now (min)": (latest["mean_delay_sec"] / 60).round(1).to_numpy(),
         "Forecast (min)": (latest["forecast"] / 60).round(1).to_numpy(),
         "Linked rail": ["DISRUPTED" if d else "normal" for d in latest["rail_any_disrupted"]],
@@ -74,8 +81,8 @@ with monitor:
     })
     st.dataframe(table, width="stretch", hide_index=True)
     st.map(pd.DataFrame({
-        "lat": [routes[r].lat for r in latest["route_id"]],
-        "lon": [routes[r].lon for r in latest["route_id"]],
+        "lat": [routes.at[r, "lat"] for r in latest["route_id"]],
+        "lon": [routes.at[r, "lon"] for r in latest["route_id"]],
         "size": (latest["forecast"].clip(lower=30) * 2).to_numpy(),
     }), latitude="lat", longitude="lon", size="size")
     st.caption("Dots sit at each route's centre; size grows with the forecast delay.")
@@ -109,10 +116,15 @@ with models_tab:
     st.subheader("What each information source adds")
     st.write(f"Evaluation: {report['evaluation']}. Every model is trained only on data from before the block "
              "it forecasts. A = no model at all; B-F each add one source to the model before.")
-    cols = ["model", "rmse_sec", "mae_sec", "disruption_rmse_sec", "disruption_mae_sec", "surge_f1"]
+    cols = ["model", "rmse_sec", "mae_sec", "disruption_rmse_sec", "major_rmse_sec", "surge_f1"]
     st.dataframe(pd.DataFrame(report["models"])[cols], width="stretch", hide_index=True)
-    st.caption(f"{report['test_rows']:,} test rows, {report['test_rows_in_disruption_windows']:,} in rail-disruption "
-               f"windows, {report['test_surge_events']} surge events (≥3 min above the past hour, or ≥7 min late).")
+    st.caption(f"{report['bus_routes']} bus routes; {report['test_rows']:,} test rows, "
+               f"{report['test_rows_in_disruption_windows']:,} during any rail disruption and "
+               f"{report['test_rows_in_major_disruptions']:,} during a major one (suspension or 振替輸送); "
+               f"{report['test_surge_events']} surge events (≥3 min above the past hour, or ≥7 min late).")
+    if report.get("hand_checked_routes"):
+        with st.expander("Same comparison on the 8 hand-checked routes only"):
+            st.dataframe(pd.DataFrame(report["hand_checked_routes"]), width="stretch", hide_index=True)
     for name in ("ablation_comparison.png", "sanity_check.png", "feature_importance.png"):
         if (ARTIFACTS_DIR / name).exists():
             st.image(str(ARTIFACTS_DIR / name), width="stretch")

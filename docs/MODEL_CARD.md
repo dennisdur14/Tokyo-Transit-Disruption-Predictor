@@ -22,7 +22,12 @@
 - **Current:** synthetic data from `src/simulate.py` (28 days, 8 routes, 6 rail lines). Bus spillover
   is planted from hidden incident attributes and never from the bulletin text or parser output.
 - **Being collected:** real Toei bus positions with timetable-based delay estimates, ODPT rail
-  bulletins and Open-Meteo weather, every 15 minutes from 18 November 2026.
+  bulletins and Open-Meteo weather, every 15 minutes from 24 November 2026 (sparser from 18 Nov).
+  The real-data analysis covers every Toei route that meets a rail line (133 routes, linked
+  automatically), excluding route-days with broken trip labels.
+- **First look (1 Dec 2026, one week):** learning from recent bus delays and weather beats
+  persistence by about 11%; adding rail information does not improve forecasts yet. Too few major
+  disruptions so far to conclude anything.
 
 ## Evaluation
 
@@ -40,9 +45,9 @@
 
 | | Change in disruption-window RMSE vs. model C, mean of 5 seeds |
 |---|---|
-| D. + status header | planted −8.7%, placebo +0.5% |
-| E. + parsed bulletin text | planted −18.4% (every seed improved, by 0.2% to 34.1%), placebo +0.4% |
-| F. + TF-IDF embeddings | planted −17.9%, placebo +1.3% |
+| D. + status header | planted −8.6%, placebo +0.0% |
+| E. + parsed bulletin text | planted −18.3% (4 of 5 seeds improved; the fifth +0.4%), placebo +0.6% |
+| F. + TF-IDF embeddings | planted −17.7%, placebo +1.4% |
 
 Negative means lower error. Seed-level results are in `artifacts/sanity_check_runs.csv` after
 `python -m src.sanity_check`.

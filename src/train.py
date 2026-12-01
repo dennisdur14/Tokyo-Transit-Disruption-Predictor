@@ -23,7 +23,7 @@ import pandas as pd
 from sklearn.metrics import f1_score, mean_absolute_error, root_mean_squared_error
 
 from src import charts
-from src.config import ARTIFACTS_DIR, BUS_ROUTES, HORIZON_SECONDS, SQL_DIR, get_connection
+from src.config import ARTIFACTS_DIR, HORIZON_SECONDS, SQL_DIR, get_connection
 from src.ingest import read_metadata
 from src.nlp_parser import CAUSE_RULES, UNKNOWN_CAUSE, BulletinTextEmbedder
 from src.simulate import JST
@@ -39,7 +39,6 @@ STATUS_COLS = ["status_any_abnormal", "status_any_suspended", "status_any_delay"
                "status_strong_abnormal"]
 PARSED_COLS = ["rail_any_disrupted", "rail_any_suspended", "rail_any_resumed", "rail_any_furikae",
                "rail_max_severity", "rail_strong_max_severity", "rail_strong_furikae", "rail_disrupted_snapshots"]
-ROUTE_LEVELS = [r.route_id for r in BUS_ROUTES]
 CAUSE_LEVELS = [c[0] for c in CAUSE_RULES] + [UNKNOWN_CAUSE[0], "none"]
 
 PERSISTENCE = "A. Persistence (delay in 30 min = delay now)"
@@ -92,10 +91,10 @@ def rolling_origin_folds(df: pd.DataFrame, n_folds: int = N_FOLDS, first_test_at
         yield train, test
 
 
-def make_features(df: pd.DataFrame, embedder: BulletinTextEmbedder, fit: bool):
+def make_features(df: pd.DataFrame, embedder: BulletinTextEmbedder, fit: bool, route_levels: list[str]):
     """All model inputs plus the column list for each model. Fixed category levels keep
     train/test/dashboard columns identical."""
-    routes = pd.get_dummies(pd.Categorical(df["route_id"], categories=ROUTE_LEVELS), prefix="route", dtype=float)
+    routes = pd.get_dummies(pd.Categorical(df["route_id"], categories=route_levels), prefix="route", dtype=float)
     causes = pd.get_dummies(pd.Categorical(df["top_rail_cause"], categories=CAUSE_LEVELS), prefix="cause", dtype=float)
     texts = df["recent_bulletins_ja"].fillna("").tolist()
     emb = embedder.fit_transform(texts) if fit else embedder.transform(texts)
@@ -139,18 +138,17 @@ def fit_predict(X_train: pd.DataFrame, train: pd.DataFrame, X_test: pd.DataFrame
     return model, model.predict(X_test[cols])
 
 
-def _scores(y: np.ndarray, pred: np.ndarray, test: pd.DataFrame, disrupted: np.ndarray) -> dict[str, Any]:
+def _scores(y: np.ndarray, pred: np.ndarray, test: pd.DataFrame, windows: dict[str, np.ndarray]) -> dict[str, Any]:
     recent = test["rolling_60m_delay_sec"].to_numpy()
     pred_surge = ((pred - recent >= SURGE_ABOVE_RECENT_SEC) | (pred >= SURGE_ABSOLUTE_SEC)).astype(int)
     rmse = lambda a, b: round(float(root_mean_squared_error(a, b)), 2) if len(a) else None  # noqa: E731
     mae = lambda a, b: round(float(mean_absolute_error(a, b)), 2) if len(a) else None  # noqa: E731
-    return {
-        "rmse_sec": rmse(y, pred),
-        "mae_sec": mae(y, pred),
-        "disruption_rmse_sec": rmse(y[disrupted], pred[disrupted]),
-        "disruption_mae_sec": mae(y[disrupted], pred[disrupted]),
-        "surge_f1": round(float(f1_score(test["target_surge_30m"], pred_surge, zero_division=0)), 3),
-    }
+    out = {"rmse_sec": rmse(y, pred), "mae_sec": mae(y, pred)}
+    for name, mask in windows.items():
+        out[f"{name}_rmse_sec"] = rmse(y[mask], pred[mask])
+        out[f"{name}_mae_sec"] = mae(y[mask], pred[mask])
+    out["surge_f1"] = round(float(f1_score(test["target_surge_30m"], pred_surge, zero_division=0)), 3)
+    return out
 
 
 def evaluate(db_path: str | Path | None = None, df: pd.DataFrame | None = None,
@@ -160,12 +158,13 @@ def evaluate(db_path: str | Path | None = None, df: pd.DataFrame | None = None,
     if labeled["bucket_15m_epoch"].nunique() < MIN_LABELED_BUCKETS:
         raise SystemExit(f"Only {labeled['bucket_15m_epoch'].nunique()} usable 15-minute intervals so far "
                          f"(need {MIN_LABELED_BUCKETS}+, i.e. a few days). Keep collecting, then retry.")
+    route_levels = sorted(labeled["route_id"].unique())
     preds = {name: [] for name in MODEL_NAMES}
     tests, fold_rmse = [], {name: [] for name in MODEL_NAMES}
     for train, test in rolling_origin_folds(labeled, n_folds):
         embedder = BulletinTextEmbedder(n_components=8)  # refit per fold: training text only
-        X_train, tiers = make_features(train, embedder, fit=True)
-        X_test, _ = make_features(test, embedder, fit=False)
+        X_train, tiers = make_features(train, embedder, True, route_levels)
+        X_test, _ = make_features(test, embedder, False, route_levels)
         fold_preds = {PERSISTENCE: test["mean_delay_sec"].to_numpy()}
         for name, cols in tiers.items():
             _, fold_preds[name] = fit_predict(X_train, train, X_test, test, cols, predict_change)
@@ -176,13 +175,22 @@ def evaluate(db_path: str | Path | None = None, df: pd.DataFrame | None = None,
 
     test = pd.concat(tests, ignore_index=True)
     y = test[TARGET].to_numpy()
-    # "Disruption window": a linked rail line showed trouble (header or text) in the last hour.
+    # "Disruption window": a linked rail line showed any trouble (header or text) in the last hour.
+    # "Major": trains stopped or 振替輸送 announced -- the events that should push riders onto buses.
     disrupted = ((test["rail_any_disrupted"] == 1) | (test["status_any_abnormal"] == 1)).to_numpy()
-    models = []
+    major = ((test["rail_any_suspended"] == 1) | (test["rail_any_furikae"] == 1)
+             | (test["status_any_suspended"] == 1)).to_numpy()
+    windows = {"disruption": disrupted, "major": major}
+    hand = (test["hand_checked"] == 1).to_numpy()
+    models, hand_checked = [], []
     for name in MODEL_NAMES:
-        models.append({"model": name, **_scores(y, np.concatenate(preds[name]), test, disrupted),
-                       "rmse_by_test_block": fold_rmse[name]})
-        log.info("%-44s RMSE %7.2f | disruption RMSE %s", name, models[-1]["rmse_sec"], models[-1]["disruption_rmse_sec"])
+        pred = np.concatenate(preds[name])
+        models.append({"model": name, **_scores(y, pred, test, windows), "rmse_by_test_block": fold_rmse[name]})
+        if hand.any():  # the original 8 routes, whose rail links were checked by hand
+            sub = _scores(y[hand], pred[hand], test[hand], {k: v[hand] for k, v in windows.items()})
+            hand_checked.append({"model": name, **{k: sub[k] for k in ("rmse_sec", "disruption_rmse_sec", "major_rmse_sec")}})
+        log.info("%-44s RMSE %7.2f | disruption RMSE %s | major %s", name, models[-1]["rmse_sec"],
+                 models[-1]["disruption_rmse_sec"], models[-1]["major_rmse_sec"])
 
     first, last = (pd.Timestamp(int(t), unit="s", tz="UTC").tz_convert(JST).isoformat()
                    for t in (test["bucket_15m_epoch"].min(), test["bucket_15m_epoch"].max()))
@@ -191,10 +199,13 @@ def evaluate(db_path: str | Path | None = None, df: pd.DataFrame | None = None,
         "evaluation": f"rolling origin, {n_folds} successive test blocks from {first[:16]} to {last[:16]} (JST)",
         "models_predict": "change from current delay" if predict_change else "delay level",
         "labeled_rows": len(labeled),
+        "bus_routes": len(route_levels),
         "test_rows": len(test),
         "test_rows_in_disruption_windows": int(disrupted.sum()),
+        "test_rows_in_major_disruptions": int(major.sum()),
         "test_surge_events": int(test["target_surge_30m"].sum()),
         "models": models,
+        "hand_checked_routes": hand_checked,
     }
 
 
@@ -202,16 +213,18 @@ def fit_final_model(df: pd.DataFrame) -> dict[str, Any]:
     """After evaluating, refit the full model (F) on every labelled row, for the dashboard."""
     labeled = df[df[TARGET].notna()].reset_index(drop=True)
     embedder = BulletinTextEmbedder(n_components=8)
-    X, tiers = make_features(labeled, embedder, fit=True)
+    route_levels = sorted(labeled["route_id"].unique())
+    X, tiers = make_features(labeled, embedder, True, route_levels)
     cols = tiers[MODEL_NAMES[-1]]
     model = build_model()
     model.fit(X[cols], labeled[TARGET] - labeled["mean_delay_sec"])
-    return {"model": model, "feature_columns": cols, "embedder": embedder, "predicts_change": True}
+    return {"model": model, "feature_columns": cols, "embedder": embedder, "route_levels": route_levels,
+            "predicts_change": True}
 
 
 def forecast(bundle: dict[str, Any], rows: pd.DataFrame) -> np.ndarray:
     """Forecast 30-minute-ahead delay for feature rows using a saved model bundle."""
-    X, _ = make_features(rows, bundle["embedder"], fit=False)
+    X, _ = make_features(rows, bundle["embedder"], False, bundle["route_levels"])
     change = bundle["model"].predict(X[bundle["feature_columns"]])
     return rows["mean_delay_sec"].to_numpy() + change
 
@@ -244,12 +257,15 @@ def _plot_ablation(report: dict[str, Any], path: Path) -> None:
     models = report["models"]
     labels = [m["model"] for m in models]
     colors = [charts.MUTED if m["model"] == PERSISTENCE else charts.SERIES[0] for m in models]
-    fig, (left, right) = charts.figure(n_panels=2, width=9.0, height=3.5)
+    fig, (left, middle, right) = charts.figure(n_panels=3, width=11.0, height=3.5)
     fig.subplots_adjust(top=0.78, wspace=0.08)
     charts.hbars(left, labels, [m["rmse_sec"] for m in models], colors, panel_title="All test rows")
-    charts.hbars(right, [""] * len(labels), [m["disruption_rmse_sec"] or 0 for m in models], colors,
-                 panel_title=f"Rail-disruption windows ({report['test_rows_in_disruption_windows']:,} rows)")
-    right.set_yticks([])
+    charts.hbars(middle, [""] * len(labels), [m["disruption_rmse_sec"] or 0 for m in models], colors,
+                 panel_title=f"Any rail disruption ({report['test_rows_in_disruption_windows']:,} rows)")
+    charts.hbars(right, [""] * len(labels), [m["major_rmse_sec"] or 0 for m in models], colors,
+                 panel_title=f"Major: suspension or furikae ({report['test_rows_in_major_disruptions']:,} rows)")
+    for ax in (middle, right):
+        ax.set_yticks([])
     charts.titles(fig, "30-minute bus delay forecast error, RMSE in seconds (lower is better)",
                   data_label(report["data"]) + f"; {N_FOLDS} rolling test blocks")
     charts.save(fig, path)
@@ -258,7 +274,11 @@ def _plot_ablation(report: dict[str, Any], path: Path) -> None:
 def _plot_importance(model, cols: list[str], report: dict[str, Any], path: Path) -> None:
     if not hasattr(model, "feature_importances_"):
         return
-    imp = pd.Series(model.feature_importances_, index=cols).sort_values(ascending=False).head(12)
+    imp = pd.Series(model.feature_importances_, index=cols)
+    # One bar for "which route" instead of one per route (there can be 100+ route indicators).
+    is_route = imp.index.str.startswith("route_")
+    imp = pd.concat([imp[~is_route], pd.Series({"route (all route indicators)": imp[is_route].sum()})])
+    imp = imp.sort_values(ascending=False).head(12)
     fig, (ax,) = charts.figure(width=7.0, height=3.6)
     fig.subplots_adjust(top=0.8)
     charts.hbars(ax, list(imp.index), list(imp.values), [charts.SERIES[0]] * len(imp), fmt="{:.2f}")

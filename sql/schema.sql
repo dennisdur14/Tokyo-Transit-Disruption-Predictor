@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS bus_routes (
     name_en         TEXT NOT NULL,
     name_ja         TEXT NOT NULL,
     lat             REAL NOT NULL,
-    lon             REAL NOT NULL
+    lon             REAL NOT NULL,
+    hand_checked    INTEGER NOT NULL DEFAULT 0  -- 1 = one of the 8 routes whose links were checked by hand
 );
 
 -- Many-to-many: a bus route can be exposed to several rail lines and vice versa.
@@ -24,6 +25,8 @@ CREATE TABLE IF NOT EXISTS route_rail_links (
     route_id TEXT NOT NULL REFERENCES bus_routes(route_id),
     line_id  TEXT NOT NULL REFERENCES rail_lines(line_id),
     relation TEXT NOT NULL,               -- parallel / same_endpoints / crosses / shares_terminal
+    n_shared_stations INTEGER,            -- automatic links: stations the route and line share
+    source   TEXT NOT NULL DEFAULT 'hand',-- hand (src/config.py) or auto (src/network.py)
     PRIMARY KEY (route_id, line_id)
 );
 

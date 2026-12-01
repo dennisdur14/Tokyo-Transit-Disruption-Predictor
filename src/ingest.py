@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,34 +31,39 @@ from src.config import (
     SQL_DIR,
     get_connection,
 )
+from src.network import auto_links, load_reference
 from src.nlp_parser import normalize, parse_bulletin, status_category
 from src.simulate import JST, SimConfig, Simulation, simulate
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
 
-FACT_TABLES = ("rail_alerts", "bus_telemetry", "weather_hourly", "metadata")
+ALL_TABLES = ("rail_alerts", "bus_telemetry", "weather_hourly", "metadata", "route_rail_links", "bus_routes",
+              "rail_lines")
+# A route whose typical delay between 10:00 and 20:00 is this high has broken trip labels in
+# Toei's live feed (see docs/DESIGN_DECISIONS.md); real spillover lasts an hour or two, not a day.
+IMPLAUSIBLE_DAY_MEDIAN_SEC = 15 * 60
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    """Create tables and (re)write the reference data from src/config.py."""
+    """Rebuild every table from scratch (the database is always derived from raw data or a
+    simulation) and write the hand-made reference data from src/config.py."""
+    conn.execute("PRAGMA foreign_keys = OFF")
+    for table in ALL_TABLES:
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript((SQL_DIR / "schema.sql").read_text(encoding="utf-8"))
     conn.executemany(
-        "INSERT OR REPLACE INTO rail_lines VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO rail_lines (line_id, operator, name_en, name_ja, needs_key) VALUES (?, ?, ?, ?, ?)",
         [(l.line_id, l.operator, l.name_en, l.name_ja, int(l.needs_key)) for l in RAIL_LINES],
     )
     conn.executemany(
-        "INSERT OR REPLACE INTO bus_routes VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO bus_routes (route_id, route_code, gtfs_short_name, name_en, name_ja, lat, lon, hand_checked) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
         [(r.route_id, r.route_code, r.gtfs_short_name, r.name_en, r.name_ja, r.lat, r.lon) for r in BUS_ROUTES],
     )
-    conn.execute("DELETE FROM route_rail_links")
-    conn.executemany("INSERT INTO route_rail_links VALUES (?, ?, ?)", ROUTE_RAIL_LINKS)
-    conn.commit()
-
-
-def _reset_facts(conn: sqlite3.Connection) -> None:
-    for table in FACT_TABLES:
-        conn.execute(f"DELETE FROM {table}")
+    conn.executemany("INSERT INTO route_rail_links (route_id, line_id, relation, source) VALUES (?, ?, ?, 'hand')",
+                     ROUTE_RAIL_LINKS)
     conn.commit()
 
 
@@ -102,7 +108,6 @@ def load_simulation(cfg: SimConfig = SimConfig(), db_path: str | Path | None = N
     conn = get_connection(db_path)
     try:
         init_db(conn)
-        _reset_facts(conn)
         parse_rail_rows(sim.rail).to_sql("rail_alerts", conn, if_exists="append", index=False)
         sim.bus.drop(columns=["truth_spillover_sec"]).to_sql("bus_telemetry", conn, if_exists="append", index=False)
         sim.weather.to_sql("weather_hourly", conn, if_exists="append", index=False)
@@ -133,7 +138,11 @@ def read_snapshots(raw_dir: str | Path = RAW_DIR):
             log.warning("Skipping unreadable snapshot %s: %s", path, exc)
 
 
-def load_snapshots(raw_dir: str | Path = RAW_DIR, db_path: str | Path | None = None) -> dict[str, int]:
+def load_snapshots(raw_dir: str | Path = RAW_DIR, db_path: str | Path | None = None,
+                   network: tuple[list[dict], list[dict]] | None = None) -> dict[str, int]:
+    """Load collected snapshots. Every Toei route that meets a rail line is included, linked
+    automatically (src/network.py); `network` = (bus_stops, stations), default data/reference/."""
+    network = network if network is not None else load_reference()
     rail_rows, vehicle_rows, weather_rows, n_snapshots = [], [], [], 0
     for snap in read_snapshots(raw_dir):
         n_snapshots += 1
@@ -156,19 +165,29 @@ def load_snapshots(raw_dir: str | Path = RAW_DIR, db_path: str | Path | None = N
     conn = get_connection(db_path)
     try:
         init_db(conn)
-        _reset_facts(conn)
         rail = pd.DataFrame(rail_rows).drop_duplicates(["line_id", "observed_epoch"])
         _add_unknown_lines(conn, rail["line_id"].unique())
         parse_rail_rows(rail).to_sql("rail_alerts", conn, if_exists="append", index=False)
 
-        bus = _aggregate_bus(pd.DataFrame(vehicle_rows))
+        vehicles = pd.DataFrame(vehicle_rows)
+        if network is None:
+            log.warning("No reference files in data/reference/: using only the 8 hand-linked routes.")
+            route_ids = {r.gtfs_short_name: r.route_id for r in BUS_ROUTES}
+        else:
+            observed = set(vehicles["short_name"]) if not vehicles.empty else set()
+            route_ids = _register_network(conn, *network, observed=observed)
+        bus, excluded = drop_implausible_route_days(_aggregate_bus(vehicles, route_ids))
         bus.to_sql("bus_telemetry", conn, if_exists="append", index=False)
+        if not excluded.empty:
+            log.warning("Excluded %d route-days whose typical 10:00-20:00 delay was %d+ min (broken trip labels): %s",
+                        len(excluded), IMPLAUSIBLE_DAY_MEDIAN_SEC // 60,
+                        ", ".join(f"{r} x{n}" for r, n in excluded["route_id"].value_counts().items()))
 
         weather = _aggregate_weather(pd.DataFrame(weather_rows))
         weather.to_sql("weather_hourly", conn, if_exists="append", index=False)
 
-        seen = set(rail["line_id"])
-        for line_id in sorted({l for _, l, _ in ROUTE_RAIL_LINKS} - seen):
+        linked_lines = {row[0] for row in conn.execute("SELECT DISTINCT line_id FROM route_rail_links")}
+        for line_id in sorted(linked_lines - set(rail["line_id"])):
             log.warning("Linked line %s never appears in the snapshots -- missing ODPT key, or wrong railway ID?", line_id)
         first, last = int(rail["observed_epoch"].min()), int(rail["observed_epoch"].max())
         _write_metadata(conn, {
@@ -176,12 +195,68 @@ def load_snapshots(raw_dir: str | Path = RAW_DIR, db_path: str | Path | None = N
             "n_snapshots": n_snapshots,
             "first_snapshot": datetime.fromtimestamp(first, JST).isoformat(),
             "last_snapshot": datetime.fromtimestamp(last, JST).isoformat(),
+            "n_bus_routes": bus["route_id"].nunique(),
+            "links": "automatic" if network is not None else "hand-made (8 routes)",
+            "excluded_route_days": "; ".join(f"{r} {d}" for r, d in zip(excluded["route_id"], excluded["day"])) or "none",
         })
         counts = {"snapshots": n_snapshots, "rail_rows": len(rail), "bus_rows": len(bus), "weather_rows": len(weather)}
         log.info("Loaded collected data: %s", counts)
         return counts
     finally:
         conn.close()
+
+
+def _register_network(conn: sqlite3.Connection, bus_stops: list[dict], stations: list[dict],
+                      observed: set[str]) -> dict[str, str]:
+    """Add every observed route that meets a rail line, and replace the hand-made links with
+    automatic ones. Returns GTFS short name -> route_id (the original 8 keep their IDs)."""
+    links = [l for l in auto_links(bus_stops, stations) if l.route in observed]
+    hand = {r.gtfs_short_name: r.route_id for r in BUS_ROUTES}
+    coords: dict[str, list[tuple[float, float]]] = {}
+    for s in bus_stops:
+        coords.setdefault(s["route"], []).append((float(s["lat"]), float(s["lon"])))
+    route_ids = {}
+    for short in sorted({l.route for l in links}):
+        if short in hand:
+            route_ids[short] = hand[short]
+            continue
+        route_ids[short] = f"Toei.{short}"
+        code = re.sub(r"\(.*\)$", "", short)
+        lat, lon = np.mean(coords[short], axis=0)
+        conn.execute("INSERT INTO bus_routes (route_id, route_code, gtfs_short_name, name_en, name_ja, lat, lon, "
+                     "hand_checked) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+                     (route_ids[short], code, short, code, code, round(float(lat), 4), round(float(lon), 4)))
+    _add_unknown_lines(conn, {l.line_id for l in links})
+    conn.execute("DELETE FROM route_rail_links")
+    conn.executemany(
+        "INSERT INTO route_rail_links (route_id, line_id, relation, n_shared_stations, source) VALUES (?, ?, ?, ?, 'auto')",
+        [(route_ids[l.route], l.line_id, l.relation, len(l.stations)) for l in links],
+    )
+    conn.commit()
+    log.info("Linked %d bus routes to %d rail lines automatically (%d links).",
+             len(route_ids), len({l.line_id for l in links}), len(links))
+    return route_ids
+
+
+def drop_implausible_route_days(bus: pd.DataFrame, limit_sec: float = IMPLAUSIBLE_DAY_MEDIAN_SEC,
+                                min_buckets: int = 8) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Remove route-days whose typical 10:00-20:00 delay is implausibly high for a whole day.
+
+    That pattern comes from Toei's live feed tagging buses with the wrong trips (it hit 都02
+    every day from 24 Nov 2026). Returns (kept rows, table of excluded route-days)."""
+    if bus.empty:
+        return bus, pd.DataFrame(columns=["route_id", "day", "median_min"])
+    local = pd.to_datetime(bus["bucket_15m_epoch"], unit="s", utc=True).dt.tz_convert(JST)
+    day = local.dt.strftime("%Y-%m-%d")
+    daytime = (local.dt.hour >= 10) & (local.dt.hour < 20)
+    stats = bus[daytime].groupby([bus["route_id"][daytime], day[daytime]])["mean_delay_sec"].agg(["median", "count"])
+    bad = stats[(stats["median"] >= limit_sec) & (stats["count"] >= min_buckets)]
+    bad_keys = set(bad.index)
+    keep = [(r, d) not in bad_keys for r, d in zip(bus["route_id"], day)]
+    excluded = bad.reset_index().rename(columns={"level_0": "route_id", "level_1": "day"})
+    excluded.columns = ["route_id", "day", "median", "count"]
+    excluded["median_min"] = (excluded["median"] / 60).round(1)
+    return bus[keep].reset_index(drop=True), excluded[["route_id", "day", "median_min"]]
 
 
 def _add_unknown_lines(conn: sqlite3.Connection, line_ids) -> None:
@@ -193,11 +268,10 @@ def _add_unknown_lines(conn: sqlite3.Connection, line_ids) -> None:
     conn.commit()
 
 
-def _aggregate_bus(vehicles: pd.DataFrame) -> pd.DataFrame:
+def _aggregate_bus(vehicles: pd.DataFrame, route_by_short_name: dict[str, str]) -> pd.DataFrame:
     cols = ["route_id", "bucket_15m_epoch", "n_vehicles", "mean_delay_sec", "p90_delay_sec"]
     if vehicles.empty:
         return pd.DataFrame(columns=cols)
-    route_by_short_name = {r.gtfs_short_name: r.route_id for r in BUS_ROUTES}
     v = vehicles.assign(route_id=vehicles["short_name"].map(route_by_short_name)).dropna(subset=["route_id"])
     v = v.drop_duplicates(["trip_id", "vehicle_epoch"])  # same position report seen twice
     v["bucket_15m_epoch"] = v["vehicle_epoch"] - v["vehicle_epoch"] % BUCKET_SECONDS

@@ -57,7 +57,7 @@ A test swaps in a nonsense parser and checks the bus delays don't change.
 
 **Why a placebo?** If rail features "help" in a world where rail has no effect, information is
 leaking from the future somewhere. The placebo world is identical except for the effect, so any
-gain there is a red flag. Across 5 seeds the placebo gains stay within ±2.6%.
+gain there is a red flag. Across 5 seeds the placebo gains stay within ±2.4%.
 
 ## Data
 
@@ -94,16 +94,37 @@ PostgreSQL support but couldn't actually run on it.
 ("git scraping"). A separate `data` branch keeps the main branch's history clean. Each snapshot is
 a new file of about 18 KB, so the repository grows by roughly 50 MB a month.
 
-**Why are the route–rail links hand-made?** They are a hypothesis read off each route's real stop
-list: which lines it runs alongside or crosses. Only Toei and Tokyo Metro lines are linked, because
-ODPT's feed has no JR East or Tokyu bulletins (checked with a key). The real-data analysis is what
-tests the links.
+**Why link every bus route automatically instead of studying 8 hand-picked ones?** The first week
+of real data showed that big disruptions (a suspension or 振替輸送) happened only once on the 6 lines
+linked to the original 8 routes. A few weeks of that is 3-5 events: whatever the result, it could be
+luck. The collector already saves every Toei bus, so linking all routes multiplies the usable events
+at no cost (632 rows during major disruptions after one week, instead of 39).
+
+**How does the linking work, and why trust it?** Many Toei stops are named after the station they
+serve (春日駅前). A route is linked to a line when one of its stops has the same name as one of the
+line's stations *and* is within 600 m of it; the distance check stops a same-named place elsewhere
+from matching. Two or more shared stations count as "parallel". It reproduces all 24 links first
+worked out by hand from the stop lists, and finds none to faraway lines (Yokohama, Tama). The 8
+original routes stay flagged as hand-checked, and results are also reported for them alone. Only
+Toei and Tokyo Metro lines (and the Rinkai Line) can be linked, because ODPT's feed has no JR East or
+Tokyu bulletins (checked with a key).
+
+**Why drop whole route-days at 15+ minutes?** From 24 Nov 2026, 都02 read about 25 minutes late
+every day, including weekends. Its timetable was byte-for-byte unchanged and a route sharing its
+streets was unaffected, so Toei's live feed was tagging its buses with the wrong trips. Across all
+routes, 910 of 967 route-days had a typical 10:00-20:00 delay under 6 minutes, and a separate cluster
+sat at 15-27 minutes. A real disruption spills over for an hour or two, not a whole day, so a whole-day
+typical delay of 15+ minutes marks broken data. A test checks that a one-hour spike is kept.
+
+**Why report major disruptions separately?** Most alerts are minor (「一部列車遅延」, some trains a few
+minutes late) and unlikely to move riders onto buses. Suspensions and 振替輸送 are the events the
+question is about, so they get their own error column instead of being averaged away.
 
 ## What I'd do next
 
 - An event study: average bus delay in the hours around each real disruption, compared with the same
   route at the same time on normal days.
 - A "minutes since the disruption began" feature. Long suspensions behave differently from short ones.
-- Derive the route–rail links from geography (stations within a few hundred metres of a route's stops)
-  instead of by hand.
+- Weight links by how close the bus stop is to the station, or by how many passengers use the
+  station, instead of treating every shared station alike.
 - Confidence intervals per test block (bootstrap over days), so a gain can be told apart from noise.
