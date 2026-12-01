@@ -10,6 +10,7 @@ venv/
 data/*.db
 data/raw/
 data/gtfs_cache/
+data/reference/*.zip
 artifacts/*
 !artifacts/.gitkeep
 

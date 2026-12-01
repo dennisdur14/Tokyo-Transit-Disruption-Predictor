@@ -13,6 +13,11 @@ on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch: # adds a "Run workflow" button in the Actions tab
+    inputs:
+      refresh_stations:
+        description: "Also re-download the rail station lists (data/reference)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write # needed to push to the data branch
@@ -64,12 +69,20 @@ jobs:
           ODPT_API_KEY: ${{ secrets.ODPT_API_KEY }} # optional
         run: python -m src.collect --out datastore/raw --gtfs-cache .gtfs-cache
 
+      # Only when started by hand with "refresh_stations" ticked. Tokyo Metro's station list
+      # needs the ODPT key, which only exists here as a secret.
+      - name: Refresh rail station lists
+        if: ${{ inputs.refresh_stations }}
+        env:
+          ODPT_API_KEY: ${{ secrets.ODPT_API_KEY }}
+        run: python -m src.network stations --out datastore/reference/rail_stations.csv
+
       - name: Commit the snapshot to the data branch
         run: |
           cd datastore
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add raw
+          git add -A
           if git diff --cached --quiet; then
             echo "Nothing new to commit."
             exit 0
