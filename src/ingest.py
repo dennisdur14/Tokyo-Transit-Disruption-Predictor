@@ -148,6 +148,8 @@ def load_snapshots(raw_dir: str | Path = RAW_DIR, db_path: str | Path | None = N
         n_snapshots += 1
         t = int(snap["collected_epoch"])
         for r in snap.get("rail", []):
+            if not r.get("railway"):
+                continue  # an operator-wide notice, not about one line
             rail_rows.append({"line_id": r["railway"], "observed_epoch": t,
                               "status_ja": r.get("status_ja") or "", "text_ja": r.get("text_ja") or ""})
         for v in snap.get("buses", []):

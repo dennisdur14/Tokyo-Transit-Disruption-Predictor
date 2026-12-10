@@ -34,7 +34,8 @@ STATIONS_CSV = REFERENCE_DIR / "rail_stations.csv"
 MAX_DISTANCE_M = 600
 ODPT_STATION_PUBLIC_URL = "https://api-public.odpt.org/api/v4/odpt:Station"
 ODPT_STATION_URL = "https://api.odpt.org/api/v4/odpt:Station"
-KEYED_OPERATORS = ["TokyoMetro", "TWR", "TamaMonorail", "YokohamaMunicipal"]  # Toei needs no key
+# Toei needs no key. MIR (Tsukuba Express) joined ODPT's train-information feed on 5 Dec 2026.
+KEYED_OPERATORS = ["TokyoMetro", "TWR", "MIR", "TamaMonorail", "YokohamaMunicipal"]
 
 _BRACKETS = re.compile(r"[(\[〈《【⟨].*?[)\]〉》】⟩]")
 _STATION_SUFFIX = re.compile(r"駅(?:前|[^駅]{0,6}口)?$")  # 駅 / 駅前 / 駅西口 / 駅丸の内南口 / 駅入口
