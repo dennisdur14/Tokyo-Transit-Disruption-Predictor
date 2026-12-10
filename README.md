@@ -54,7 +54,7 @@ flowchart LR
 - **Linking routes to rail lines automatically.** Many Toei stops are named after the station they
   serve (春日駅前 = "in front of Kasuga Station"). `src/network.py` links a bus route to a rail line
   when one of its stops has the same name as one of the line's stations *and* lies within 600 m of
-  it; two or more shared stations count as running parallel. This links 133 of Toei's routes to 17
+  it; two or more shared stations count as running parallel. This links 133 of Toei's routes to 18
   rail lines and reproduces every link that was first worked out by hand for 8 routes.
 - **Catching broken data.** Toei's live feed sometimes tags a route's buses with the wrong trips,
   which makes them look 20-30 minutes late all day (都02 has done this every day since 24 Nov 2026).
@@ -115,7 +115,7 @@ about 2.5 minutes. Toei's keyless rail feed covers its six lines; its normal-ser
 「現在、１５分以上の遅延はありません。」("no delays of 15 minutes or more"), which a naive keyword
 parser misreads as a delay. With an ODPT key (24 Nov 2026) the rail feed adds Tokyo Metro's lines and
 a few smaller operators, but no JR East or Tokyu lines, so the project links bus routes only to Toei
-and Tokyo Metro lines (and the Rinkai Line).
+and Tokyo Metro lines (plus the Rinkai Line, and the Tsukuba Express, which ODPT added on 5 Dec).
 
 After the first week of 15-minute collection (24 Nov-1 Dec 2026):
 

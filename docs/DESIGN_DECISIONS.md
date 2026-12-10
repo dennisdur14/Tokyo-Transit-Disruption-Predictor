@@ -106,7 +106,7 @@ line's stations *and* is within 600 m of it; the distance check stops a same-nam
 from matching. Two or more shared stations count as "parallel". It reproduces all 24 links first
 worked out by hand from the stop lists, and finds none to faraway lines (Yokohama, Tama). The 8
 original routes stay flagged as hand-checked, and results are also reported for them alone. Only
-Toei and Tokyo Metro lines (and the Rinkai Line) can be linked, because ODPT's feed has no JR East or
+Toei and Tokyo Metro lines (plus the Rinkai Line and Tsukuba Express) can be linked, because ODPT's feed has no JR East or
 Tokyu bulletins (checked with a key).
 
 **Why drop whole route-days at 15+ minutes?** From 24 Nov 2026, 都02 read about 25 minutes late
