@@ -8,19 +8,20 @@ tickets on other lines and on buses. Stranded riders pile onto parallel bus rout
 longer, and delays build. This project collects real-time Tokyo data to test whether that spillover
 is measurable, and builds a forecasting pipeline that reads the bulletins.
 
-## Status (1 Dec 2026)
+## Status (18 Dec 2026)
 
 | Part | Status |
 |---|---|
 | Live collector: every Toei bus with a delay estimate, 20 rail lines' bulletins, weather | ✅ Working; every 15 minutes since 24 Nov (99%+ of runs) |
 | Automatic links between all ~130 bus routes and the rail lines they meet | ✅ Working; reproduces all 24 hand-made links |
 | Pipeline: SQLite → SQL features → forecasting models → dashboard | ✅ Working and tested |
-| Validation on synthetic data with a planted effect and a placebo | ✅ Done, see below |
+| Event study: bus delays before and after each major rail disruption | ✅ Working and tested |
+| Validation on synthetic data with a planted effect and a placebo | ✅ Done for the forecasts and the event study |
 | Parser accuracy on hand-labelled **real** bulletins | ⏳ Labelling in progress |
-| Results on **real** data | ⏳ Pipeline runs on 133 routes; after one week the rail information does not yet improve forecasts. Too few major disruptions so far; analysis continues into January |
+| Results on **real** data | ⏳ First month done, see [below](#real-data-the-first-month): the bulletins don't improve forecasts, and nearby buses don't get clearly later after a disruption starts. Collecting until early January for the final analysis |
 
-**No real-world result is claimed yet.** Every model number below comes from synthetic data and only
-shows that the pipeline behaves correctly.
+**Real-data results are preliminary:** one month and 17 disruption incidents. The synthetic results
+only show that the pipeline behaves correctly.
 
 ## How it works
 
@@ -40,6 +41,7 @@ flowchart LR
     DB --> FEAT["sql/features.sql<br/>one row per route per 15 min"]
     FEAT --> TRAIN["src/train.py<br/>models A-F, rolling-origin test"]
     FEAT --> CHECK["src/sanity_check.py<br/>planted vs. placebo"]
+    DB --> EVENT["src/event_study.py<br/>delays around each disruption<br/>vs. ordinary weeks"]
     TRAIN --> APP["app.py<br/>Streamlit dashboard"]
 ```
 
@@ -70,6 +72,10 @@ flowchart LR
   (XGBoost) predict the *change* from the current delay. Results are reported for all rows, for rows
   during any rail disruption, and separately for **major** disruptions (trains stopped or 振替輸送),
   the events that should actually push riders onto buses.
+- **Event study.** `src/event_study.py` lines up every start of a major disruption and follows each
+  linked bus route from 2 hours before to 3 hours after, measured against the route's own delay in
+  the 2 hours before. The same routes at the same times a week earlier and later show what an
+  ordinary day looks like, and 95% ranges come from resampling whole incidents.
 
 Design choices and their reasons are in [docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md).
 
@@ -107,6 +113,11 @@ One run with the default seed (`python -m src.train`):
 
 Seed 42 happens to be one of the favourable seeds; use the 5-seed numbers above as the summary.
 
+The event study gets the same check. In 6 simulations (3 seeds, 14 and 28 days) it finds the planted
+effect every time: buses run 129-361 s later after a disruption starts, with every 95% range above
+zero, and parallel routes more than crossing ones. In the placebo worlds it stays near zero (−16 to
++4 s). So an effect of the planted size would not be missed on real data.
+
 ## Real data: first checks
 
 In the first snapshots (18 Nov 2026, about 10:15-10:40 JST), every bus in Toei's live feed (593 in one
@@ -132,6 +143,49 @@ After the first week of 15-minute collection (24 Nov-1 Dec 2026):
 
 These are checks that the data supports the plan, not results.
 
+## Real data: the first month
+
+Collected 18 Nov-19 Dec 2026: 2,444 snapshots, 130 linked bus routes with enough data. This is
+preliminary; everything will be rerun on the full data in January.
+
+**Do the bulletins improve 30-minute forecasts?** No. Learning from recent bus delays and weather (C)
+cuts the error of persistence by 15%. Adding the rail status header, the parsed bulletin text or the
+text embeddings changes the error by less than 1% overall, in each of the 4 test blocks, and during
+major disruptions. On the 8 hand-checked routes alone it doesn't help either: during their major
+disruptions the text models are 2-3% worse.
+
+| Model (4 rolling test blocks, 6-19 Dec, 68,096 rows) | RMSE, all rows | any rail disruption | major disruption |
+|---|---:|---:|---:|
+| A. Persistence: delay in 30 min = delay now | 121.6 s | 122.1 s | 118.7 s |
+| B. Time of day + route | 118.4 s | 119.4 s | 115.7 s |
+| C. + recent bus delays & weather | 104.0 s | 104.6 s | 100.6 s |
+| D. + rail status header (no text) | 103.8 s | 104.4 s | 100.6 s |
+| E. + bulletin text, parsed by rules | 103.9 s | 104.6 s | 101.4 s |
+| F. + bulletin text, TF-IDF embeddings | 103.9 s | 104.7 s | 101.4 s |
+
+**Do nearby buses run later when a disruption starts?** The event study (`python -m src.event_study`):
+
+![Bus delays around major rail disruptions](docs/figures/event_study.png)
+
+- 24 starts of a major disruption on 10 lines, which are 17 separate incidents: lines that share
+  track, such as the Fukutoshin and Yurakucho lines, report one incident twice. Every one came with
+  振替輸送. With their linked bus routes, that makes 613 incident-route pairs.
+- **No clear rise after the start.** In the 15-90 minutes after it, linked routes ran 4 s later than
+  in the 2 hours before (95% range −7 to +16 s). On ordinary days at the same times the change was
+  +2 s. An average rise of more than about 20 s would probably have shown up. Routes that run
+  alongside the line (+1 s) reacted no more than routes that only cross it (+5 s).
+- **A small rise before the start.** Delays crept up by 12 s over the lead-up (95% range +2 to +21 s;
+  +11 to +16 s when any one incident is left out), while ordinary days stayed flat (−1 s). Part of
+  this is reporting delay: in the 5 incidents whose bulletin says when it began, the first snapshot
+  showing it came a median of 7 minutes later. But the rise starts earlier than that, which points to
+  something that delays trains and buses at the same time, such as weather or crowding, or to chance.
+- **Together:** by the time a disruption appears in the bulletins, any extra bus delay is already
+  visible in the recent bus delays that the models use, so the bulletins have nothing to add.
+
+Caveats: 17 incidents is few. Every major disruption came with 振替輸送, so its effect can't be told
+apart from the suspension's. The bulletins in the feed never name the alternatives riders should
+take. Links come from stop and station names, not from rider counts.
+
 ## Quickstart
 
 ```bash
@@ -142,6 +196,7 @@ pip install -r requirements.txt
 python -m src.ingest simulate    # 28 days of synthetic data (fixed seed: same numbers every run)
 python -m src.train              # models A-F with rolling-origin evaluation; charts in artifacts/
 python -m src.sanity_check       # planted vs. placebo over 5 seeds (about a minute)
+python -m src.event_study        # bus delays around each major rail disruption; chart in artifacts/
 pytest                           # test suite
 streamlit run app.py             # dashboard
 ```
@@ -169,6 +224,7 @@ To analyse what has been collected so far:
 git clone --branch data --single-branch https://github.com/<you>/<repo>.git ../tokyo-transit-data
 python -m src.ingest snapshots --raw-dir ../tokyo-transit-data/raw
 python -m src.train
+python -m src.event_study
 ```
 
 To measure the parser on real bulletins, run `python -m src.parser_eval export`, fill in the `label_*`
@@ -212,6 +268,7 @@ erDiagram
         text line_id FK
         text status_ja
         text text_ja
+        int origin_epoch "when it began, if stated"
         text status_category
         int is_disrupted
         int is_suspended
@@ -238,9 +295,12 @@ themselves from it.
 
 ## Limitations
 
-- No result on real data yet; the synthetic results depend on assumed incident rates and effect sizes.
-- Major rail disruptions are rare (about one a week on any given group of lines), so the real-data
-  answer depends on collecting for several weeks.
+- Real-data results cover one month and 17 incidents so far; the synthetic results depend on assumed
+  incident rates and effect sizes.
+- Major rail disruptions are rare on any one group of lines (about one a week), so the real-data
+  answer depends on collecting for several weeks across all linked lines.
+- Every major disruption so far came with 振替輸送, so the effects of a suspension and of 振替輸送
+  can't be separated, and the bulletins never say which alternatives riders should take.
 - Bus delay is estimated from 15-minute position snapshots (about ±1 minute per bus), not measured at stops.
 - Route-to-line links come from stop and station names within 600 m. A stop that isn't named after
   its station is missed, and "near a station" doesn't prove riders transfer there; the real-data
@@ -273,12 +333,14 @@ src/ingest.py              simulation or snapshots -> SQLite
 src/nlp_parser.py          Japanese bulletin rules + TF-IDF embedder
 src/train.py               models A-F, rolling-origin evaluation, charts
 src/sanity_check.py        planted vs. placebo over several seeds
+src/event_study.py         bus delays around each major rail disruption, with a placebo
 src/parser_eval.py         export bulletins for labelling; score the parser
 src/charts.py              shared chart style
 sql/schema.sql             tables
 sql/features.sql           feature engineering (CTEs, window functions)
 data/reference/            every Toei route's stops; every rail line's stations
-tests/                     parser, simulator, no-lookahead, linking, data-quality, collector and end-to-end tests
+tests/                     parser, simulator, no-lookahead, linking, data-quality, event-study, collector and
+                           end-to-end tests
 docs/MODEL_CARD.md         model card
 docs/DESIGN_DECISIONS.md   why things are done the way they are
 ```

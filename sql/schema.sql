@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS rail_alerts (
     line_id          TEXT NOT NULL REFERENCES rail_lines(line_id),
     status_ja        TEXT NOT NULL,       -- short status header ('' when the operator sends none)
     text_ja          TEXT NOT NULL,       -- free-text bulletin
+    origin_epoch     INTEGER,             -- when the operator says the incident began (often not given)
     status_category  TEXT NOT NULL,       -- header only: normal / delay / suspended / resumed / other
     is_disrupted     INTEGER NOT NULL,    -- parser output from here down
     parsed_cause     TEXT NOT NULL,

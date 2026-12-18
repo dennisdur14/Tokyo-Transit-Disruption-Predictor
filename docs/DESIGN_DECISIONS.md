@@ -120,10 +120,40 @@ typical delay of 15+ minutes marks broken data. A test checks that a one-hour sp
 minutes late) and unlikely to move riders onto buses. Suspensions and 振替輸送 are the events the
 question is about, so they get their own error column instead of being averaged away.
 
+## Event study
+
+**Why an event study as well as the forecasts?** If rail information doesn't improve the forecasts,
+there are two possible reasons: buses don't react to rail disruptions at all, or they do react but the
+recent bus delays already tell the model. Looking at the delays themselves, and at *when* they change
+relative to the disruption, separates the two.
+
+**Why compare each route with its own 2 hours before?** Routes differ in how late they usually run.
+The "usual" delay is a median, and averages sit above medians because a few very late buses pull them
+up. Measuring the change from the same route's own lead-in removes both effects, so 0 means "as late
+as before".
+
+**Why a placebo a week earlier and later?** The same routes, at the same clock time on the same
+weekday, without a disruption, show what an ordinary day looks like. Without it, a normal rise into
+the evening rush could be mistaken for a rail effect. Windows with a disruption on the route's lines
+are skipped.
+
+**Why resample whole incidents for the 95% range?** Routes hit by the same incident move together,
+so treating 600 incident-route pairs as independent would make the range far too narrow. Lines that
+share track (Fukutoshin and Yurakucho, Namboku and Mita) report one incident twice, so starts within
+30 minutes of each other count as one incident, and each route counts once per incident.
+
+**Why must the line be seen running normally just before?** Before 24 Nov, collection ran only a few
+times a day, so a disruption's first snapshot could be hours after it began. Requiring a normal
+snapshot in the 30 minutes before keeps only starts known to within 15 minutes.
+
+**Does it work?** On simulated data it finds the planted effect in all 6 runs tried (129-361 s, with
+parallel routes hit harder than crossing ones, as planted) and stays near zero in the placebo world
+(−16 to +4 s). A test checks both.
+
 ## What I'd do next
 
-- An event study: average bus delay in the hours around each real disruption, compared with the same
-  route at the same time on normal days.
+- Test the "shared cause" explanation for the small rise before disruptions: compare disruption days
+  with ordinary days on rainfall, and use the bulletins' own start times where they are given.
 - A "minutes since the disruption began" feature. Long suspensions behave differently from short ones.
 - Weight links by how close the bus stop is to the station, or by how many passengers use the
   station, instead of treating every shared station alike.

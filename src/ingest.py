@@ -71,6 +71,7 @@ def parse_rail_rows(df: pd.DataFrame) -> pd.DataFrame:
     """Add the header category and the parser's fields to raw (line, time, header, text) rows."""
     parsed = [parse_bulletin(t, s) for t, s in zip(df["text_ja"], df["status_ja"])]
     out = df[["line_id", "observed_epoch", "status_ja", "text_ja"]].copy()
+    out["origin_epoch"] = df["origin_epoch"].astype("Int64") if "origin_epoch" in df else pd.NA
     out.insert(0, "alert_id", [
         hashlib.sha1(f"{l}:{e}".encode()).hexdigest()[:16] for l, e in zip(df["line_id"], df["observed_epoch"])
     ])
@@ -151,7 +152,8 @@ def load_snapshots(raw_dir: str | Path = RAW_DIR, db_path: str | Path | None = N
             if not r.get("railway"):
                 continue  # an operator-wide notice, not about one line
             rail_rows.append({"line_id": r["railway"], "observed_epoch": t,
-                              "status_ja": r.get("status_ja") or "", "text_ja": r.get("text_ja") or ""})
+                              "status_ja": r.get("status_ja") or "", "text_ja": r.get("text_ja") or "",
+                              "origin_epoch": _epoch(r.get("time_of_origin"))})
         for v in snap.get("buses", []):
             if v.get("delay_s") is not None:
                 vehicle_rows.append({"short_name": normalize(v.get("route_short_name")),
@@ -259,6 +261,17 @@ def drop_implausible_route_days(bus: pd.DataFrame, limit_sec: float = IMPLAUSIBL
     excluded.columns = ["route_id", "day", "median", "count"]
     excluded["median_min"] = (excluded["median"] / 60).round(1)
     return bus[keep].reset_index(drop=True), excluded[["route_id", "day", "median_min"]]
+
+
+def _epoch(iso_time: str | None) -> int | None:
+    """ODPT timestamp such as '2026-12-09T09:32:00+09:00' -> unix seconds (None if missing or unreadable)."""
+    if not iso_time:
+        return None
+    try:
+        t = datetime.fromisoformat(iso_time)
+    except ValueError:
+        return None
+    return int((t if t.tzinfo else t.replace(tzinfo=JST)).timestamp())
 
 
 def _add_unknown_lines(conn: sqlite3.Connection, line_ids) -> None:

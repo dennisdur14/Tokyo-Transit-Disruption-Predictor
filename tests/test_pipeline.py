@@ -27,14 +27,14 @@ def test_simulation_to_report(tmp_path):
         assert (art / name).exists()
 
 
-def _write_snapshot(raw_dir, epoch: int, delay: int, text: str) -> None:
+def _write_snapshot(raw_dir, epoch: int, delay: int, text: str, origin: str = "") -> None:
     snap = {
         "schema": 1, "collected_at": "", "collected_epoch": epoch, "errors": {},
         "buses": [{"vehicle_id": "V1", "trip_id": f"T{epoch}", "route_id": "006", "route_short_name": "都01(T01)",
                    "direction_id": 1, "stop_sequence": 4, "stop_id": "x", "vehicle_epoch": epoch - 30,
                    "lat": 35.66, "lon": 139.73, "delay_s": delay, "sched_gap_s": 120}],
         "rail": [{"railway": "odpt.Railway:Toei.Oedo", "operator": "odpt.Operator:Toei", "status_ja": "",
-                  "status_en": "", "text_ja": text, "text_en": "", "dc_date": "", "time_of_origin": "",
+                  "status_en": "", "text_ja": text, "text_en": "", "dc_date": "", "time_of_origin": origin,
                   "source": "public"}],
         "weather": {"time_utc": "", "temp_c": 15.0, "precip_mm_15min": 0.5, "wind_speed_ms": 2.0, "weather_code": 61},
     }
@@ -47,17 +47,19 @@ def test_snapshots_to_database_and_labels(tmp_path):
     raw = tmp_path / "raw"
     raw.mkdir()
     normal, suspended = "現在、１５分以上の遅延はありません。", "人身事故の影響で、全線で運転を見合わせています。"
-    t0 = 1_794_960_000  # a 15-minute boundary
+    t0 = 1_794_960_000  # a 15-minute boundary (09:00 JST)
     _write_snapshot(raw, t0 + 60, 120, normal)
-    _write_snapshot(raw, t0 + 960, 300, suspended)
+    _write_snapshot(raw, t0 + 960, 300, suspended, origin="2026-11-18T09:10:00+09:00")
     db = tmp_path / "real.db"
     counts = load_snapshots(raw, db_path=db)
     assert counts == {"snapshots": 2, "rail_rows": 2, "bus_rows": 2, "weather_rows": 1}
     with sqlite3.connect(db) as conn:
-        rail = pd.read_sql("SELECT text_ja, is_disrupted, is_suspended FROM rail_alerts ORDER BY observed_epoch", conn)
+        rail = pd.read_sql("SELECT text_ja, is_disrupted, is_suspended, origin_epoch FROM rail_alerts "
+                           "ORDER BY observed_epoch", conn)
         meta = dict(conn.execute("SELECT key, value FROM metadata").fetchall())
         weather = conn.execute("SELECT precip_mm FROM weather_hourly").fetchone()[0]
     assert rail["is_disrupted"].tolist() == [0, 1] and rail["is_suspended"].tolist() == [0, 1]
+    assert rail["origin_epoch"].isna().tolist() == [True, False] and rail["origin_epoch"][1] == t0 + 600
     assert meta["data_source"] == "collected"
     assert weather == 2.0  # 0.5 mm per 15 minutes -> 2 mm per hour
 

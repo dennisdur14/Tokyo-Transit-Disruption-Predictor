@@ -9,13 +9,14 @@
 - **Inputs:** time of day and route; recent bus delays and weather; the rail status header of linked
   lines; what the rule-based parser reads from their Japanese bulletins (disrupted, suspended,
   resumed, 振替輸送, cause, heuristic severity); TF-IDF embeddings of the bulletin text.
-- **Version:** November 2026. Hyperparameters are fixed, not tuned.
+- **Version:** December 2026. Hyperparameters are fixed, not tuned.
 
 ## Intended use
 
 - A research and portfolio project testing whether rail-disruption bulletins carry information about
   later bus delays.
-- **Not** for operational dispatching or passenger information. It has not been validated on real data.
+- **Not** for operational dispatching or passenger information. It has been evaluated on one month
+  of real data only.
 
 ## Data
 
@@ -25,9 +26,12 @@
   bulletins and Open-Meteo weather, every 15 minutes from 24 November 2026 (sparser from 18 Nov).
   The real-data analysis covers every Toei route that meets a rail line (133 routes, linked
   automatically), excluding route-days with broken trip labels.
-- **First look (1 Dec 2026, one week):** learning from recent bus delays and weather beats
-  persistence by about 11%; adding rail information does not improve forecasts yet. Too few major
-  disruptions so far to conclude anything.
+- **First month (18 Nov-19 Dec 2026):** learning from recent bus delays and weather (C) beats
+  persistence by about 15% (RMSE 104.0 s vs. 121.6 s). Adding rail information (D-F) changes the
+  error by less than 1%, also during major disruptions (100.6-101.4 s vs. 100.6 s for C). The event
+  study (`src/event_study.py`) explains why: linked bus routes run no clearly later after a major
+  disruption starts (+4 s, 95% range −7 to +16 s, 17 incidents), and the small rise there is comes
+  *before* the bulletin appears, where recent bus delays already capture it.
 
 ## Evaluation
 
@@ -54,12 +58,13 @@ Negative means lower error. Seed-level results are in `artifacts/sanity_check_ru
 
 ## Limitations and risks
 
-- No real-data performance is known yet. The synthetic results depend on assumed incident rates and
-  effect sizes.
+- Real-data performance is known for one month only, with 17 major disruption incidents. The
+  synthetic results depend on assumed incident rates and effect sizes.
 - Rare, large disruptions dominate the error. With few incidents to learn from, the gain can vanish:
   in one of five synthetic seeds the text model gained almost nothing and the embedding model made
   forecasts slightly worse.
 - ODPT's rail feed has no JR East or Tokyu bulletins, so disruptions on those lines are invisible.
 - Bus delays are estimated from position snapshots (about ±1 minute) and the feed has gaps.
-- The route-to-rail links are a hand-made hypothesis.
+- The route-to-rail links come from stop and station names within 600 m: a hypothesis about where
+  riders transfer, not a measurement.
 - The parser's severity score is a hand-set heuristic, not a calibrated probability.
